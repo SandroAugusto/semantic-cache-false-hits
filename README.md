@@ -3,7 +3,7 @@
 **In short:**
 
 - **A similarity threshold alone is not a safety mechanism.** On real patient questions, keeping wrong answers to 1% of related-but-different questions takes a threshold (0.907, with nomic-embed-text) that reuses only 29.5% of true rewrites.
-- **A small LLM judge does not escape the trade-off.** On real questions it moves along it, adding seconds per query on CPU; on hand-written pairs it looked far better than it is.
+- **A small LLM judge does not escape the trade-off.** On real questions it moves along it, adding one to two seconds per query on CPU; on hand-written pairs it looked far better than it is.
 - **Neither does a model trained for the task, as tested.** A cross-encoder trained on duplicate questions reused fewer real rewrites than the cosine threshold at the same share of wrong acceptances.
 - **It is not one embedding model.** Three models, one of them multilingual, all rank the hard negatives above the paraphrases.
 - **If you run a semantic cache anyway,** pick the threshold from your own traffic's mix of rewrites and near-misses, not from a benchmark, and measure the wrong-answer rate it implies (table in Track A).
@@ -188,11 +188,13 @@ Experiments 1 and 2 used pairs I wrote by changing one word. Track A uses real p
 
 All 1,524 original questions go into the cache. 150 rewrites and 150 related questions (seed 42) then search the **entire** cache, as they would in production (`npm run track-a`, report in [`results/mqp/report.md`](results/mqp/report.md)).
 
-**Real questions separate better than my hand-written pairs, but not enough.** Rewrites average 0.858 similarity to their original, related questions 0.708, and only 4.7% of related questions are closer than the rewrite. Still, at 0.75 the cache serves a wrong answer to 42% of related questions, and keeping related questions below 1% (pair level) takes a threshold of 0.907, which reuses only 29.5% of rewrites.
+**Real questions separate better than my hand-written pairs, but not enough.** Rewrites average 0.858 similarity to their original, related questions 0.708, and only 4.7% of related questions are closer than the rewrite. Still, at 0.75 the cache serves a wrong answer to 38 to 40% of related questions (hand labels below), and keeping related questions below 1% (pair level) takes a threshold of 0.907, which reuses only 29.5% of rewrites.
 
-**The whole cache adds errors of its own.** Even with no tricky traffic, 3.3% of rewrites matched a *different* cached question at thresholds up to 0.70. MQP only labels each query against its own original, so these hits on a different question are counted as wrong without a label saying so: the wrong-answer rates on this page are an upper bound, and the answers saved a lower bound, until those hits are labeled by hand. Each run lists them in `results/.annotation/` (kept out of git, since it contains dataset text) and counts them in the report's "Hits on a different original" section.
+**The whole cache adds errors of its own.** Even with no tricky traffic, 3.3% of rewrites matched a *different* cached question at thresholds up to 0.70. MQP only labels each query against its own original, so it says nothing about these hits. Each run lists them in `results/.annotation/` (kept out of git, since it contains dataset text) and counts them in the report's "Hits on a different original" section.
 
-**The judge is much weaker on real questions.** qwen2.5:3b let through 7.3% of related questions (11 of 150), against 0 of 30 in Experiment 2, and rejected a third of valid rewrites (64% reused, against 97% available). Some of those rejections may be right: doctors were told they could change details that would not alter their answer, such as an age.
+**I labeled those hits by hand.** For each one I asked whether the answer to the cached question would answer the query. Of the 79 pairs in this run, 71 got a same or different label and 8 stay unknown, so the rates that depend on them are ranges (report section "With hand labels", labels in [`data/mqp-labels.csv`](data/mqp-labels.csv)). Most of these hits were wrong answers indeed. At 0.70, related questions get a wrong answer 71.3 to 75.3% of the time, against 77.3% when every such hit counts as wrong. Rewrites get a wrong answer 1.3 to 2.0% of the time, against 3.3%. The labels lower the wrong-answer rates by 1 to 7 points and change none of the conclusions. They are my judgment, not ground truth, and the main tables in the report still count every unlabeled hit as wrong.
+
+**The judge is much weaker on real questions.** qwen2.5:3b let through 6.0% of related questions (9 of 150; 11 before the hand labels, 2 of which were served a cached question that asks the same thing), against 0 of 30 in Experiment 2, and rejected a third of valid rewrites (64% reused, against 97% available). Some of those rejections may be right: doctors were told they could change details that would not alter their answer, such as an age.
 
 **Against a higher threshold, the judge is not a clear win.** Wrong answers / answers saved per 1,000 queries that have a close question in the cache, by the share of related questions in that traffic:
 
@@ -203,9 +205,11 @@ All 1,524 original questions go into the cache. 150 rewrites and 150 related que
 | threshold 0.60 + qwen2.5:3b judge | 0 / 640 | 7 / 576 | 18 / 480 | 37 / 320 |
 | threshold 0.60 + qwen2.5:7b judge | 13 / 860 | 28 / 774 | 50 / 645 | 87 / 430 |
 
-The 3B judge saves more than the 0.85 threshold but also serves more wrong answers, and adds about 2.2 s per query on these runners: it moves along roughly the same trade-off instead of escaping it.
+This table comes from the main tables of the reports, so it counts every hit on a different cached question as wrong: an upper bound on wrong answers.
 
-**A bigger judge is more lenient, not more accurate.** qwen2.5:7b reused 86% of rewrites (the 3B judge: 64%) but accepted 16% of related questions (the 3B judge: 7.3%) and served a different cached answer to 1.3% of rewrites. Its wrong-answer counts match the plain 0.80 threshold exactly, with about 11% more answers saved, at 9.2 s per query on CPU (p95 13.9 s). That is a small gain for a large cost, and still worse on errors than the 0.85 threshold. Report: [`results/mqp-qwen2.5-7b/report.md`](results/mqp-qwen2.5-7b/report.md) (top-1 only, since top-3 added nothing for the 3B judge). The 0.85 row is computed from the rates in the report. Passing the top 3 neighbors to the judge instead of the top 1 added nothing (the right question was already the nearest neighbor 96.7% of the time) and slightly more wrong answers.
+The 3B judge saves more than the 0.85 threshold but also serves more wrong answers, and adds 1.2 s per query on CPU in the latest run (2.3 s in the previous one, on the same free runners): it moves along roughly the same trade-off instead of escaping it.
+
+**A bigger judge is more lenient, not more accurate.** qwen2.5:7b reused 86% of rewrites (the 3B judge: 64%) but accepted 16% of related questions (the 3B judge: 7.3%, both counting unlabeled hits as wrong; the 7B report was not rerun with the labels) and served a different cached answer to 1.3% of rewrites. Its wrong-answer counts match the plain 0.80 threshold exactly, with about 11% more answers saved, at 9.2 s per query on CPU (p95 13.9 s). That is a small gain for a large cost, and still worse on errors than the 0.85 threshold. Report: [`results/mqp-qwen2.5-7b/report.md`](results/mqp-qwen2.5-7b/report.md) (top-1 only, since top-3 added nothing for the 3B judge). The 0.85 row is computed from the rates in the report. Passing the top 3 neighbors to the judge instead of the top 1 added nothing (the right question was already the nearest neighbor 96.7% of the time) and slightly more wrong answers.
 
 **So Experiment 2 overstated the judge.** Hand-written, one-word hard negatives are easy for an LLM to spot; real near-misses are not. Two judges and one prompt were tested here, both small enough to run on free CPU runners; a frontier model may do better, at a much higher price per check.
 
@@ -235,7 +239,7 @@ This is one cross-encoder, trained on Quora questions and used on medical ones, 
 3. **Both orders on real questions.** Order symmetry was measured on the hand-written pairs only; Track A still judges one order.
 4. **A cost model with prices.** Break-even generation time is reported for CPU latency; GPU latency and prices per call are still open.
 5. **More languages.** `bge-m3` is multilingual, but the questions are in English. A commercial embedding model needs an API key and is not included.
-6. **Label the unlabeled hits.** Track A's wrong-answer rates stay an upper bound until the hits on a different original are labeled by hand.
+6. **A second labeler.** The hand labels for Track A are one person's judgment, and 8 pairs stay unknown. A second labeler would show how much the ranges depend on who labels.
 
 ## Context
 
