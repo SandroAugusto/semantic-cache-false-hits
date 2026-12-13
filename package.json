@@ -16,7 +16,8 @@
     "verify": "node src/verify.ts",
     "chart": "node src/chart.ts",
     "track-a": "node src/cache-sim.ts",
-    "rerank": "node src/rerank.ts"
+    "rerank": "node src/rerank.ts",
+    "labels": "node src/labels-cli.ts"
   },
   "license": "MIT",
   "devDependencies": {

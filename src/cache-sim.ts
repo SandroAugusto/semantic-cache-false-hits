@@ -9,15 +9,28 @@
  * its top-k neighbors from the entire cache, so a wrong neighbor can win, as in production.
  */
 import { shortDigest } from './ollama-models.ts';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { OllamaEmbedder } from './embed.ts';
 import { type Verdict, OllamaJudge } from './judge.ts';
 import { cosineSimilarity, percentile } from './metrics.ts';
 import { MQP_URL, loadMqp, seededShuffle } from './mqp.ts';
+import { type LabelRow, labelsForRun, pairHash, parseLabelFile } from './labels.ts';
 import { PROMPTS } from './prompts.ts';
-import { type CacheCounts, type CacheQuery, type LegacyRates, legacyRates, simulateCache } from './whole-cache.ts';
+import {
+  type Bound,
+  type CacheCounts,
+  type CacheQuery,
+  type HitLabel,
+  type LabeledRates,
+  type LegacyRates,
+  hitKey,
+  labelOtherHits,
+  labeledRates,
+  legacyRates,
+  simulateCache,
+} from './whole-cache.ts';
 
 const { values } = parseArgs({
   options: {
@@ -38,6 +51,8 @@ const { values } = parseArgs({
     out: { type: 'string', default: 'results' },
     // Folder under --out for this run's report, so runs with different judges do not overwrite each other.
     'report-dir': { type: 'string', default: 'mqp' },
+    // Hand labels for hits on other originals (ids and hashes only; see src/labels.ts).
+    labels: { type: 'string', default: 'data/mqp-labels.csv' },
   },
 });
 
@@ -73,6 +88,10 @@ const num = (v: number) => v.toFixed(3);
 // ---------- Data and embeddings ----------
 const items = await loadMqp(values.data!);
 console.log(`Loaded ${items.length} MQP questions with one rewrite and one related question each.`);
+
+const labelsExist = await access(values.labels!).then(() => true, () => false);
+const labelRows: LabelRow[] = labelsExist ? parseLabelFile(await readFile(values.labels!, 'utf8')) : [];
+console.log(`Hand labels: ${labelRows.length} in ${values.labels}${labelsExist ? '' : ' (file not found)'}.`);
 
 const embedder = new OllamaEmbedder({
   model: values['embed-model']!,
@@ -164,6 +183,7 @@ interface Outcome extends LegacyRates {
   policy: string;
   threshold: number;
   counts: CacheCounts;
+  otherHits: ReturnType<typeof simulateCache>['otherHits'];
 }
 
 const verdictOf = (q: CacheQuery, candidateId: number): boolean => {
@@ -183,7 +203,7 @@ function simulate(policy: string, threshold: number, useJudge: boolean, depth: n
     entry.policies.push(`${policy} @ ${threshold.toFixed(2)}`);
     unlabeled.set(key, entry);
   }
-  return { policy, threshold, counts, ...legacyRates(counts) };
+  return { policy, threshold, counts, otherHits, ...legacyRates(counts) };
 }
 
 const outcomes: Outcome[] = thresholds.map((t) => simulate('threshold only (top-1)', t, false, 1));
@@ -191,6 +211,19 @@ for (const t of judgeThresholds) {
   outcomes.push(simulate(`threshold + judge (top-1)`, t, true, 1));
   if (k > 1) outcomes.push(simulate(`threshold + judge (top-${k})`, t, true, k));
 }
+
+// Apply hand labels to the hits this run produced. A label whose questions changed is an error.
+const queryText = (kind: string, itemId: number) => (kind === 'rewrite' ? items[itemId].positive : items[itemId].negative);
+const runHashes = new Map(
+  [...unlabeled.values()].map((h) => [hitKey(h.kind as 'rewrite' | 'related', h.itemId, h.servedId), pairHash(queryText(h.kind, h.itemId), items[h.servedId].original)]),
+);
+const labels: Map<string, HitLabel> = labelsForRun(labelRows, runHashes);
+const labeled: (LabeledRates & { policy: string; threshold: number })[] = outcomes.map((o) => ({
+  policy: o.policy,
+  threshold: o.threshold,
+  ...labeledRates(o.counts, labelOtherHits(o.otherHits, labels)),
+}));
+const labeledPairs = [...labels.values()].filter((l) => l !== 'unknown').length;
 
 const latencies = [...verdicts.values()].map((v) => v.latencyMs);
 const invalid = [...verdicts.values()].filter((v) => !v.valid).length;
@@ -286,11 +319,31 @@ for (const o of outcomes) {
 }
 lines.push(
   '',
-  `${unlabeled.size} distinct (query, served original) pairs need a label across all policies. Until they are labeled, ` +
-    '"wrong answer" rates above are an upper bound for rewrites and for related questions alike, and the share of ' +
-    'rewrites answered correctly is a lower bound: a hit on another original may be right.',
+  `${unlabeled.size} distinct (query, served original) pairs need a label across all policies; ${labeledPairs} have a ` +
+    'same/different label. In the tables above all of them count as wrong, so the "wrong answer" rates there are an ' +
+    'upper bound for rewrites and for related questions alike, and the share of rewrites answered correctly is a lower ' +
+    'bound: a hit on another original may be right.',
   '',
 );
+
+lines.push('## With hand labels', '');
+lines.push(
+  `Hits on another original that carry a hand label (${values.labels}) are counted as right or wrong. The rest stay ` +
+    'unknown, so each rate that depends on them is shown as a range: from all unknown hits on one side to all on the ' +
+    'other. With every hit labeled, the two ends meet. The labels are one person\'s judgment, not ground truth.',
+  '',
+);
+const range = (b: Bound) => (Math.abs(b.high - b.low) < 1e-12 ? pct(b.low) : `${pct(b.low)} – ${pct(b.high)}`);
+lines.push(
+  '| Policy | Threshold | Rewrites: right answer | Rewrites: wrong answer | Related: wrong answer | Related: right answer from another original | Hits still unknown |',
+  '|---|---:|---:|---:|---:|---:|---:|',
+);
+for (const r of labeled) {
+  lines.push(
+    `| ${r.policy} | ${r.threshold.toFixed(2)} | ${range(r.rewriteCorrect)} | ${range(r.rewriteWrong)} | ${range(r.relatedWrong)} | ${range(r.relatedCorrect)} | ${pct(r.unknownShare)} |`,
+  );
+}
+lines.push('');
 
 lines.push('## Judge cost', '');
 lines.push(
@@ -302,7 +355,7 @@ lines.push(
 lines.push('## Caveats', '');
 lines.push('- The related questions were written on purpose to share keywords with the original: they are realistic in wording, not in frequency.');
 lines.push('- Rewrites may change details the doctor judged irrelevant (for example, an age). A strict judge can call those "different", which lowers savings but not safety.');
-lines.push('- Hits on a different original count as wrong in the main tables, although MQP does not label them (see above).');
+lines.push('- Hits on a different original count as wrong in the main tables, although MQP does not label them; the hand-labeled ranges are in "With hand labels".');
 lines.push('- The judge compares two questions, never the stored answer: it measures shared intent, not whether a concrete answer applies.');
 lines.push(`- ${usedPairs} sampled queries per kind: at ${pct(1 / usedPairs)} per query, small rates are noisy.`);
 if (usedPairs < sampleSize) {
@@ -328,6 +381,20 @@ await writeFile(
     ),
   ].join('\n') + '\n',
 );
+await writeFile(
+  join(outDir, 'cache-sim-labeled.csv'),
+  [
+    'policy,threshold,rewrite_correct_low,rewrite_correct_high,rewrite_wrong_low,rewrite_wrong_high,related_wrong_low,related_wrong_high,related_correct_low,related_correct_high,unknown_share',
+    ...labeled.map((r) =>
+      [
+        `"${r.policy}"`,
+        r.threshold.toFixed(2),
+        ...[r.rewriteCorrect, r.rewriteWrong, r.relatedWrong, r.relatedCorrect].flatMap((b) => [b.low, b.high]).map((v) => v.toFixed(4)),
+        r.unknownShare.toFixed(4),
+      ].join(','),
+    ),
+  ].join('\n') + '\n',
+);
 // Question texts come from MQP, which has no license, so this file stays out of git (see .gitignore).
 const annotationPath = join(values.out!, '.annotation', `${values['report-dir']}-unlabeled-hits.csv`);
 const quote = (text: string) => `"${text.replace(/"/g, '""')}"`;
@@ -345,7 +412,8 @@ await writeFile(
         quote(h.kind === 'rewrite' ? items[h.itemId].positive : items[h.itemId].negative),
         quote(items[h.servedId].original),
         quote(h.policies.join('; ')),
-        '', // To fill by hand: same / different / unknown.
+        // To fill by hand: same / different / unknown. Labels already in the labels file are filled in.
+        labels.get(hitKey(h.kind as 'rewrite' | 'related', h.itemId, h.servedId)) ?? '',
       ].join(','),
     ),
   ].join('\n') + '\n',
