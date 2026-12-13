@@ -2,7 +2,7 @@
 
 Data: [Medical Question Pairs](https://github.com/curai/medical-question-pair-dataset) (McCreery et al., KDD 2020): 1524 real patient questions, each with a doctor-written **rewrite** (same intent) and a **related** question written with similar keywords whose answer would be wrong. The dataset is downloaded at run time and not stored here, so this report shows aggregates only.
 
-Embeddings: nomic-embed-text | prefix: none. Judge: qwen2.5:3b (health).
+Embeddings: nomic-embed-text | prefix: none. Judge: qwen2.5:3b (health). Weights (Ollama digests): 0a109f422b47, 357c53fb659c.
 
 ## Part 1: pairs
 
@@ -57,12 +57,54 @@ Real traffic mixes rewrites of cached questions with related-but-different ones.
 | threshold + judge (top-1) | 0.70 | 0 / 633 | 7 / 570 | 18 / 475 | 37 / 317 |
 | threshold + judge (top-3) | 0.70 | 0 / 633 | 8 / 570 | 20 / 475 | 40 / 317 |
 
+## Hits on a different original
+
+MQP labels each query only against its own original. When the cache serves a *different* original, the dataset does not say whether that answer would be right, yet the tables above count it as wrong. This table shows how many of the counted wrong answers are such unlabeled hits; the rest are labeled wrong by MQP.
+
+| Policy | Threshold | Rewrites: other original | Related: own original (labeled wrong) | Related: other original |
+|---|---:|---:|---:|---:|
+| threshold only (top-1) | 0.55 | 5 / 150 | 76 / 150 | 74 / 150 |
+| threshold only (top-1) | 0.60 | 5 / 150 | 76 / 150 | 74 / 150 |
+| threshold only (top-1) | 0.65 | 5 / 150 | 71 / 150 | 69 / 150 |
+| threshold only (top-1) | 0.70 | 5 / 150 | 63 / 150 | 53 / 150 |
+| threshold only (top-1) | 0.75 | 3 / 150 | 43 / 150 | 20 / 150 |
+| threshold only (top-1) | 0.80 | 2 / 150 | 21 / 150 | 3 / 150 |
+| threshold only (top-1) | 0.85 | 0 / 150 | 8 / 150 | 0 / 150 |
+| threshold only (top-1) | 0.90 | 0 / 150 | 4 / 150 | 0 / 150 |
+| threshold + judge (top-1) | 0.60 | 0 / 150 | 8 / 150 | 3 / 150 |
+| threshold + judge (top-3) | 0.60 | 0 / 150 | 9 / 150 | 3 / 150 |
+| threshold + judge (top-1) | 0.70 | 0 / 150 | 8 / 150 | 3 / 150 |
+| threshold + judge (top-3) | 0.70 | 0 / 150 | 9 / 150 | 3 / 150 |
+
+79 distinct (query, served original) pairs need a label across all policies; 71 have a same/different label. In the tables above all of them count as wrong, so the "wrong answer" rates there are an upper bound for rewrites and for related questions alike, and the share of rewrites answered correctly is a lower bound: a hit on another original may be right.
+
+## With hand labels
+
+Hits on another original that carry a hand label (data/mqp-labels.csv) are counted as right or wrong. The rest stay unknown, so each rate that depends on them is shown as a range: from all unknown hits on one side to all on the other. With every hit labeled, the two ends meet. The labels are one person's judgment, not ground truth.
+
+| Policy | Threshold | Rewrites: right answer | Rewrites: wrong answer | Related: wrong answer | Related: right answer from another original | Hits still unknown |
+|---|---:|---:|---:|---:|---:|---:|
+| threshold only (top-1) | 0.55 | 98.0% – 98.7% | 1.3% – 2.0% | 93.3% – 98.0% | 2.0% – 6.7% | 10.1% |
+| threshold only (top-1) | 0.60 | 98.0% – 98.7% | 1.3% – 2.0% | 93.3% – 98.0% | 2.0% – 6.7% | 10.1% |
+| threshold only (top-1) | 0.65 | 98.0% – 98.7% | 1.3% – 2.0% | 87.3% – 91.3% | 2.0% – 6.0% | 9.5% |
+| threshold only (top-1) | 0.70 | 97.3% – 98.0% | 1.3% – 2.0% | 71.3% – 75.3% | 2.0% – 6.0% | 12.1% |
+| threshold only (top-1) | 0.75 | 93.3% – 94.0% | 0.0% – 0.7% | 38.0% – 40.0% | 2.0% – 4.0% | 17.4% |
+| threshold only (top-1) | 0.80 | 78.0% – 78.7% | 0.0% – 0.7% | 15.3% – 16.0% | 0.0% – 0.7% | 40.0% |
+| threshold only (top-1) | 0.85 | 54.0% | 0.0% | 5.3% | 0.0% | 0.0% |
+| threshold only (top-1) | 0.90 | 24.7% | 0.0% | 2.7% | 0.0% | 0.0% |
+| threshold + judge (top-1) | 0.60 | 64.0% | 0.0% | 6.0% | 1.3% | 0.0% |
+| threshold + judge (top-3) | 0.60 | 64.0% | 0.0% | 6.7% | 1.3% | 0.0% |
+| threshold + judge (top-1) | 0.70 | 63.3% | 0.0% | 6.0% | 1.3% | 0.0% |
+| threshold + judge (top-3) | 0.70 | 63.3% | 0.0% | 6.7% | 1.3% | 0.0% |
+
 ## Judge cost
 
-876 judge calls, 0 invalid replies. Latency on this runner: mean 2251 ms, p95 3806 ms.
+876 judge calls, 0 invalid replies. Latency on this runner: mean 1204 ms, p95 1958 ms.
 
 ## Caveats
 
 - The related questions were written on purpose to share keywords with the original: they are realistic in wording, not in frequency.
 - Rewrites may change details the doctor judged irrelevant (for example, an age). A strict judge can call those "different", which lowers savings but not safety.
+- Hits on a different original count as wrong in the main tables, although MQP does not label them; the hand-labeled ranges are in "With hand labels".
+- The judge compares two questions, never the stored answer: it measures shared intent, not whether a concrete answer applies.
 - 150 sampled queries per kind: at 0.7% per query, small rates are noisy.
