@@ -100,7 +100,13 @@ npm run models
 
 Caches and reports identify models by the digest Ollama reports for their tag, not by the tag alone: a tag that is re-pointed to new weights never reuses old embeddings or verdicts, and every report says which weights ran.
 
-Besides the report, Track A writes `results/.annotation/<report-dir>-unlabeled-hits.csv`: every (query, served question) pair the dataset does not label, with an empty `label` column to fill by hand.
+Besides the report, Track A writes `results/.annotation/<report-dir>-unlabeled-hits.csv`: every (query, served question) pair the dataset does not label, with an empty `label` column to fill by hand (`same`, `different` or `unknown`).
+
+```bash
+npm run labels -- --annotation results/.annotation/mqp-unlabeled-hits.csv
+```
+
+This copies the filled labels into `data/mqp-labels.csv`, which keeps only the ids, the label and a short hash of the two questions, so no dataset text is committed. The next Track A run applies them and adds a "With hand labels" table, where every rate that depends on hits still unlabeled is a range. If the dataset changes under the ids, the hash stops matching and the run fails instead of applying a label to a different pair.
 
 Three GitHub Actions workflows run everything and commit the results: `run-experiment.yml` (Experiments 1 and 2, when `data/pairs.jsonl` changes), `track-a.yml` (Track A, on demand) and `rerank.yml` (the cross-encoder baseline, on demand).
 

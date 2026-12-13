@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { type CacheCounts, type CacheQuery, legacyRates, simulateCache } from '../src/whole-cache.ts';
+import {
+  type CacheCounts,
+  type CacheQuery,
+  type HitLabel,
+  type ServedHit,
+  hitKey,
+  labelOtherHits,
+  labeledRates,
+  legacyRates,
+  simulateCache,
+} from '../src/whole-cache.ts';
 
 const q = (kind: CacheQuery['kind'], itemId: number, ...top: [number, number][]): CacheQuery => ({
   kind,
@@ -131,6 +141,110 @@ test('invariants hold on random inputs', () => {
       assertInvariants(counts);
       assert.equal(otherHits.length, counts.rewriteOther + counts.relatedOther);
       assert.ok(counts.judgeCalls <= queries.length * depth);
+    }
+  }
+});
+
+const hit = (kind: ServedHit['kind'], itemId: number, servedId: number): ServedHit => ({ kind, itemId, servedId, similarity: 0.9 });
+
+test('labelOtherHits: splits by label, and a missing label counts as unknown', () => {
+  const hits = [hit('rewrite', 1, 9), hit('rewrite', 2, 8), hit('rewrite', 3, 7), hit('related', 4, 6), hit('related', 5, 6)];
+  const labels = new Map<string, HitLabel>([
+    [hitKey('rewrite', 1, 9), 'same'],
+    [hitKey('rewrite', 2, 8), 'different'],
+    // rewrite 3 -> 7 has no label
+    [hitKey('related', 4, 6), 'unknown'],
+    [hitKey('related', 5, 6), 'same'],
+    [hitKey('rewrite', 99, 1), 'different'], // not a hit of this policy: ignored
+  ]);
+  assert.deepEqual(labelOtherHits(hits, labels), {
+    rewriteSame: 1, rewriteDifferent: 1, rewriteUnknown: 1,
+    relatedSame: 1, relatedDifferent: 0, relatedUnknown: 1,
+  });
+});
+
+test('labeled rates: worked example with labeled and unknown hits', () => {
+  // 10 rewrites: 5 own, 3 other (1 same, 1 different, 1 unknown), 2 miss.
+  // 10 related: 2 own, 4 other (1 same, 2 different, 1 unknown), 4 miss.
+  const counts: CacheCounts = {
+    rewrites: 10, related: 10,
+    rewriteOwn: 5, rewriteOther: 3, rewriteMiss: 2,
+    relatedOwn: 2, relatedOther: 4, relatedMiss: 4,
+    judgeCalls: 0,
+  };
+  const split = {
+    rewriteSame: 1, rewriteDifferent: 1, rewriteUnknown: 1,
+    relatedSame: 1, relatedDifferent: 2, relatedUnknown: 1,
+  };
+  assert.deepEqual(labeledRates(counts, split), {
+    rewriteCorrect: { low: 6 / 10, high: 7 / 10 }, // own 5 + same 1, plus the unknown one at most
+    rewriteWrong: { low: 1 / 10, high: 2 / 10 }, // different 1, plus the unknown one at most
+    rewriteMiss: 2 / 10,
+    relatedWrong: { low: 4 / 10, high: 5 / 10 }, // own 2 (MQP label) + different 2, plus the unknown one
+    relatedCorrect: { low: 1 / 10, high: 2 / 10 }, // same 1, plus the unknown one
+    unknownShare: 2 / 7, // 2 unknown of 7 hits on other originals
+  });
+});
+
+test('labeled rates: with no labels the high ends equal the legacy rates', () => {
+  const counts: CacheCounts = {
+    rewrites: 4, related: 4,
+    rewriteOwn: 2, rewriteOther: 1, rewriteMiss: 1,
+    relatedOwn: 1, relatedOther: 1, relatedMiss: 2,
+    judgeCalls: 0,
+  };
+  const split = {
+    rewriteSame: 0, rewriteDifferent: 0, rewriteUnknown: 1,
+    relatedSame: 0, relatedDifferent: 0, relatedUnknown: 1,
+  };
+  const rates = labeledRates(counts, split);
+  const legacy = legacyRates(counts);
+  assert.equal(rates.rewriteWrong.high, legacy.rewriteWrong);
+  assert.equal(rates.relatedWrong.high, legacy.relatedWrong);
+  assert.equal(rates.rewriteCorrect.low, legacy.rewriteCorrect);
+  assert.equal(rates.rewriteWrong.low, 0);
+  assert.equal(rates.unknownShare, 1);
+});
+
+test('labeled rates: refuses a split that does not match the counts', () => {
+  const counts: CacheCounts = {
+    rewrites: 2, related: 2,
+    rewriteOwn: 1, rewriteOther: 1, rewriteMiss: 0,
+    relatedOwn: 0, relatedOther: 0, relatedMiss: 2,
+    judgeCalls: 0,
+  };
+  const split = {
+    rewriteSame: 0, rewriteDifferent: 0, rewriteUnknown: 0, // drops the rewrite's other hit
+    relatedSame: 0, relatedDifferent: 0, relatedUnknown: 0,
+  };
+  assert.throws(() => labeledRates(counts, split), /do not match/);
+});
+
+test('labeled rates: invariants hold for every split of random simulations', () => {
+  let state = 11;
+  const random = () => ((state = (state * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+  const queries: CacheQuery[] = [];
+  for (let item = 0; item < 100; item++) {
+    for (const kind of ['rewrite', 'related'] as const) {
+      const top = Array.from({ length: 2 }, () => ({ id: Math.floor(random() * 10), similarity: random() }))
+        .sort((a, b) => b.similarity - a.similarity);
+      queries.push({ kind, itemId: item % 10, top });
+    }
+  }
+  const choices: (HitLabel | undefined)[] = ['same', 'different', 'unknown', undefined];
+  for (const threshold of [0.2, 0.5, 0.8]) {
+    const { counts, otherHits } = simulateCache(queries, { threshold, depth: 1 });
+    const labels = new Map<string, HitLabel>();
+    for (const h of otherHits) {
+      const choice = choices[Math.floor(random() * choices.length)];
+      if (choice) labels.set(hitKey(h.kind, h.itemId, h.servedId), choice);
+    }
+    const r = labeledRates(counts, labelOtherHits(otherHits, labels));
+    // Every rewrite is right, wrong or missed: at the low end of "right" the unknowns sit in "wrong".
+    assert.ok(Math.abs(r.rewriteCorrect.low + r.rewriteWrong.high + r.rewriteMiss - 1) < 1e-12);
+    assert.ok(Math.abs(r.rewriteCorrect.high + r.rewriteWrong.low + r.rewriteMiss - 1) < 1e-12);
+    for (const b of [r.rewriteCorrect, r.rewriteWrong, r.relatedWrong, r.relatedCorrect]) {
+      assert.ok(b.low <= b.high && b.low >= 0 && b.high <= 1);
     }
   }
 });

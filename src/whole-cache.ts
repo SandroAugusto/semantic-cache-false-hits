@@ -143,3 +143,101 @@ export function legacyRates(c: CacheCounts): LegacyRates {
     judgeCallsPerQuery: c.judgeCalls / queries,
   };
 }
+
+/**
+ * Hand label for a hit on another original. `same`: the served original asks the same thing as
+ * the query, so its answer would be right. `different`: the answer would be wrong. `unknown`: the
+ * annotator could not tell. A hit with no label counts as `unknown`.
+ */
+export type HitLabel = 'same' | 'different' | 'unknown';
+
+export const HIT_LABELS: readonly HitLabel[] = ['same', 'different', 'unknown'];
+
+export function hitKey(kind: QueryKind, itemId: number, servedId: number): string {
+  return `${kind}:${itemId}:${servedId}`;
+}
+
+export interface LabeledOtherHits {
+  rewriteSame: number;
+  rewriteDifferent: number;
+  rewriteUnknown: number;
+  relatedSame: number;
+  relatedDifferent: number;
+  relatedUnknown: number;
+}
+
+/** Splits one policy's hits on other originals by hand label. Missing labels count as unknown. */
+export function labelOtherHits(otherHits: ServedHit[], labels: ReadonlyMap<string, HitLabel>): LabeledOtherHits {
+  const split: LabeledOtherHits = {
+    rewriteSame: 0,
+    rewriteDifferent: 0,
+    rewriteUnknown: 0,
+    relatedSame: 0,
+    relatedDifferent: 0,
+    relatedUnknown: 0,
+  };
+  for (const h of otherHits) {
+    const label = labels.get(hitKey(h.kind, h.itemId, h.servedId)) ?? 'unknown';
+    const suffix = label === 'same' ? 'Same' : label === 'different' ? 'Different' : 'Unknown';
+    split[`${h.kind}${suffix}`]++;
+  }
+  return split;
+}
+
+/** The range a rate can take depending on how the unknown hits turn out. */
+export interface Bound {
+  low: number;
+  high: number;
+}
+
+export interface LabeledRates {
+  /** Rewrites served a right answer: own original, or another original labeled same. */
+  rewriteCorrect: Bound;
+  /** Rewrites served another original labeled different (low) or not labeled same (high). */
+  rewriteWrong: Bound;
+  rewriteMiss: number;
+  /** Related questions served a wrong answer: own original (MQP label), plus other originals. */
+  relatedWrong: Bound;
+  /** Related questions served another original labeled same: a right answer MQP does not count. */
+  relatedCorrect: Bound;
+  /** Share of this policy's other-original hits that still have no same/different label. */
+  unknownShare: number;
+}
+
+/**
+ * Rates once hits on other originals carry hand labels. Each rate that depends on unknown hits is
+ * a [low, high] range; with every hit labeled the two ends meet. With no labels at all, the high end
+ * of each wrong-answer rate equals the legacy rate.
+ */
+export function labeledRates(c: CacheCounts, split: LabeledOtherHits): LabeledRates {
+  if (c.rewrites === 0 || c.related === 0) throw new Error('Need at least one rewrite and one related query');
+  const rewriteSplit = split.rewriteSame + split.rewriteDifferent + split.rewriteUnknown;
+  const relatedSplit = split.relatedSame + split.relatedDifferent + split.relatedUnknown;
+  if (rewriteSplit !== c.rewriteOther || relatedSplit !== c.relatedOther) {
+    throw new Error(
+      `Labeled hits (${rewriteSplit} rewrites, ${relatedSplit} related) do not match the counts ` +
+        `(${c.rewriteOther}, ${c.relatedOther})`,
+    );
+  }
+  const others = c.rewriteOther + c.relatedOther;
+  return {
+    rewriteCorrect: {
+      low: (c.rewriteOwn + split.rewriteSame) / c.rewrites,
+      high: (c.rewriteOwn + split.rewriteSame + split.rewriteUnknown) / c.rewrites,
+    },
+    rewriteWrong: {
+      low: split.rewriteDifferent / c.rewrites,
+      high: (split.rewriteDifferent + split.rewriteUnknown) / c.rewrites,
+    },
+    rewriteMiss: c.rewriteMiss / c.rewrites,
+    relatedWrong: {
+      low: (c.relatedOwn + split.relatedDifferent) / c.related,
+      high: (c.relatedOwn + split.relatedDifferent + split.relatedUnknown) / c.related,
+    },
+    relatedCorrect: {
+      low: split.relatedSame / c.related,
+      high: (split.relatedSame + split.relatedUnknown) / c.related,
+    },
+    unknownShare: others === 0 ? 0 : (split.rewriteUnknown + split.relatedUnknown) / others,
+  };
+}

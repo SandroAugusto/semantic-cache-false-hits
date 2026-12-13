@@ -15,7 +15,11 @@ interface OllamaOptions {
   prefix: string;
   host: string;
   cachePath: string;
+  /** Texts per request. One request with ~1,500 inputs makes some Ollama builds reset the connection. */
+  batchSize?: number;
 }
+
+const DEFAULT_BATCH_SIZE = 100;
 
 /**
  * Embeddings through Ollama's HTTP API (POST /api/embed), with no dependencies.
@@ -42,11 +46,15 @@ export class OllamaEmbedder implements Embedder {
         .digest('hex');
 
     const missing = [...new Set(texts.filter((text) => !cache[keyOf(text)]))];
-    if (missing.length > 0) {
-      const vectors = await this.request(missing.map((text) => this.options.prefix + text));
-      missing.forEach((text, i) => {
+    const batchSize = this.options.batchSize ?? DEFAULT_BATCH_SIZE;
+    if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error(`batchSize must be a positive integer, got ${batchSize}`);
+    for (let start = 0; start < missing.length; start += batchSize) {
+      const batch = missing.slice(start, start + batchSize);
+      const vectors = await this.request(batch.map((text) => this.options.prefix + text));
+      batch.forEach((text, i) => {
         cache[keyOf(text)] = vectors[i];
       });
+      // Saved per batch, so a run that fails later resumes from the batches already done.
       await this.saveCache();
     }
 

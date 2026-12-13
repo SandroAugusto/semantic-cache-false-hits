@@ -57,6 +57,10 @@ something the data does not show.
   where a judge verdict alone, or a missing verdict, produces a hit.
 - When the time budget stops judging early, the report covers only the queries
   judged, and says so. Flag a rate computed over the planned sample instead.
+- A hand label applies only when the hash of its two questions matches the run's
+  (`labelsForRun`). A hit with no label, or labeled `unknown`, stays on both
+  sides of a range. Flag a path that applies a label without the hash check, or
+  that counts an unlabeled hit as right or as wrong outright.
 
 ### Judge and embedding handling
 
