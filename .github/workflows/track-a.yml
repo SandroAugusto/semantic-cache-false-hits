@@ -13,6 +13,9 @@ on:
       report_dir:
         description: Folder under results/ for the report
         default: mqp
+      orders:
+        description: Question orders the judge sees (ab, or ab,ba for both)
+        default: 'ab,ba'
 
 # Read-only by default. Only the `commit` job, which runs no downloaded code,
 # gets a token that can push.
@@ -31,6 +34,7 @@ jobs:
       JUDGE: ${{ inputs.judge }}
       TOP_K: ${{ inputs.k }}
       REPORT_DIR: ${{ inputs.report_dir }}
+      ORDERS: ${{ inputs.orders }}
     timeout-minutes: 58
     steps:
       # report_dir becomes a path (results/<report_dir>/) for the report writer and
@@ -42,6 +46,7 @@ jobs:
           [[ "$REPORT_DIR" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "report_dir must be a single folder name (letters, digits, . _ -)"
           [[ "$JUDGE" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]] || fail "judge is not a valid Ollama model name"
           [[ "$TOP_K" =~ ^[1-9][0-9]*$ ]] || fail "k must be a positive integer"
+          [[ "$ORDERS" == "ab" || "$ORDERS" == "ab,ba" ]] || fail "orders must be ab or ab,ba"
 
       - uses: actions/checkout@v4
 
@@ -71,7 +76,7 @@ jobs:
 
       - run: npm ci
       - run: npm test
-      - run: npm run track-a -- --time-budget 32 --judge "$JUDGE" --k "$TOP_K" --report-dir "$REPORT_DIR"
+      - run: npm run track-a -- --time-budget 32 --judge "$JUDGE" --k "$TOP_K" --report-dir "$REPORT_DIR" --orders "$ORDERS"
         timeout-minutes: 45
 
       - name: Save embedding and judge caches

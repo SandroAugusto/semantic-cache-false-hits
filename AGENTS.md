@@ -55,6 +55,8 @@ something the data does not show.
   test that asserts them.
 - A judge policy needs the threshold **and** the judge's verdict. Flag a path
   where a judge verdict alone, or a missing verdict, produces a hit.
+- A both-orders policy needs "same" in both orders and costs two judge calls per
+  candidate. Flag a path that accepts on one order, or counts one call.
 - When the time budget stops judging early, the report covers only the queries
   judged, and says so. Flag a rate computed over the planned sample instead.
 - A hand label applies only when the hash of its two questions matches the run's

@@ -25,6 +25,8 @@ import {
   type HitLabel,
   type LabeledRates,
   type LegacyRates,
+  type OrderPair,
+  countOrderFlips,
   hitKey,
   labelOtherHits,
   labeledRates,
@@ -42,7 +44,10 @@ const { values } = parseArgs({
     'judge-thresholds': { type: 'string', default: '0.6,0.7' },
     judge: { type: 'string', default: 'qwen2.5:3b' },
     prompt: { type: 'string', default: 'health' },
-    'max-judge-calls': { type: 'string', default: '1500' },
+    // "ab": the judge sees the new question first, as a real cache would ask. "ab,ba": also with
+    // the cached question first, to measure order symmetry and a policy that needs both to agree.
+    orders: { type: 'string', default: 'ab,ba' },
+    'max-judge-calls': { type: 'string', default: '2000' },
     // Stop judging after this many minutes and report on the queries finished so far.
     'time-budget': { type: 'string', default: '35' },
     'embed-model': { type: 'string', default: 'nomic-embed-text' },
@@ -76,6 +81,8 @@ const seed = Number(values.seed);
 if (!Number.isInteger(seed)) throw new Error(`--seed must be an integer, got "${values.seed}"`);
 const thresholds = thresholdList('thresholds', values.thresholds!);
 const judgeThresholds = thresholdList('judge-thresholds', values['judge-thresholds']!);
+if (values.orders !== 'ab' && values.orders !== 'ab,ba') throw new Error(`--orders must be "ab" or "ab,ba", got "${values.orders}"`);
+const bothOrders = values.orders === 'ab,ba';
 if (!PROMPTS[values.prompt!]) throw new Error(`Unknown prompt "${values.prompt}"`);
 // The report folder is joined to --out and, in CI, passed to `git add`: one folder name, no path.
 if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(values['report-dir']!)) {
@@ -145,10 +152,11 @@ const plannedCalls = queries.reduce(
 );
 console.log(
   `Cache: ${items.length} stored questions. Queries: ${queries.length}. ` +
-    `Judge calls needed at most: ${plannedCalls} (top-${k}, threshold ${lowestJudgeThreshold}).`,
+    `Judge calls needed at most: ${plannedCalls * (bothOrders ? 2 : 1)} (top-${k}, threshold ${lowestJudgeThreshold}` +
+    `${bothOrders ? ', both orders' : ''}).`,
 );
-if (plannedCalls > Number(values['max-judge-calls'])) {
-  throw new Error(`Would need ${plannedCalls} judge calls; limit is ${values['max-judge-calls']}. Lower --sample.`);
+if (plannedCalls * (bothOrders ? 2 : 1) > Number(values['max-judge-calls'])) {
+  throw new Error(`Would need ${plannedCalls * (bothOrders ? 2 : 1)} judge calls; limit is ${values['max-judge-calls']}. Lower --sample.`);
 }
 
 const judge = new OllamaJudge({
@@ -159,6 +167,8 @@ const judge = new OllamaJudge({
   cachePath: join(values.out!, '.judge-cache.json'),
 });
 const verdicts = new Map<string, Verdict>();
+/** The same candidates with the cached question first; empty unless --orders is "ab,ba". */
+const reversed = new Map<string, Verdict>();
 const budgetMs = Number(values['time-budget']) * 60_000;
 const judgingStarted = Date.now();
 let done = 0;
@@ -171,6 +181,7 @@ for (const q of queries) {
   for (const c of q.top.filter((c) => c.similarity >= lowestJudgeThreshold)) {
     // The new question first, the cached one second, as a real cache would ask.
     verdicts.set(`${q.kind}:${q.itemId}:${c.id}`, await judge.judge(q.text, items[c.id].original));
+    if (bothOrders) reversed.set(`${q.kind}:${q.itemId}:${c.id}`, await judge.judge(items[c.id].original, q.text));
   }
   if (++done % 50 === 0) console.log(`  judged queries: ${done}/${queries.length}`);
 }
@@ -186,17 +197,26 @@ interface Outcome extends LegacyRates {
   otherHits: ReturnType<typeof simulateCache>['otherHits'];
 }
 
-const verdictOf = (q: CacheQuery, candidateId: number): boolean => {
-  const verdict = verdicts.get(`${q.kind}:${q.itemId}:${candidateId}`);
+const verdictIn = (map: Map<string, Verdict>) => (q: CacheQuery, candidateId: number): boolean => {
+  const verdict = map.get(`${q.kind}:${q.itemId}:${candidateId}`);
   if (!verdict) throw new Error(`No judge verdict for ${q.kind} ${q.itemId} vs. cached ${candidateId}`);
   return verdict.same;
 };
+const verdictOf = verdictIn(verdicts);
+const reversedOf = verdictIn(reversed);
+// Both orders must say "same".
+const bothOrdersOf = (q: CacheQuery, candidateId: number): boolean => verdictOf(q, candidateId) && reversedOf(q, candidateId);
 
 // Hits on an original other than the query's own, across all policies: the set MQP leaves unlabeled.
 const unlabeled = new Map<string, { kind: string; itemId: number; servedId: number; similarity: number; policies: string[] }>();
 
-function simulate(policy: string, threshold: number, useJudge: boolean, depth: number): Outcome {
-  const { counts, otherHits } = simulateCache(usedQueries, { threshold, depth, judge: useJudge ? verdictOf : undefined });
+type JudgeMode = 'none' | 'ab' | 'both';
+
+function simulate(policy: string, threshold: number, mode: JudgeMode, depth: number): Outcome {
+  const judgeFn = mode === 'none' ? undefined : mode === 'ab' ? verdictOf : bothOrdersOf;
+  const { counts, otherHits } = simulateCache(usedQueries, { threshold, depth, judge: judgeFn });
+  // A both-orders check asks the judge twice about every candidate.
+  if (mode === 'both') counts.judgeCalls *= 2;
   for (const h of otherHits) {
     const key = `${h.kind}:${h.itemId}:${h.servedId}`;
     const entry = unlabeled.get(key) ?? { ...h, policies: [] };
@@ -206,10 +226,14 @@ function simulate(policy: string, threshold: number, useJudge: boolean, depth: n
   return { policy, threshold, counts, otherHits, ...legacyRates(counts) };
 }
 
-const outcomes: Outcome[] = thresholds.map((t) => simulate('threshold only (top-1)', t, false, 1));
+const outcomes: Outcome[] = thresholds.map((t) => simulate('threshold only (top-1)', t, 'none', 1));
 for (const t of judgeThresholds) {
-  outcomes.push(simulate(`threshold + judge (top-1)`, t, true, 1));
-  if (k > 1) outcomes.push(simulate(`threshold + judge (top-${k})`, t, true, k));
+  outcomes.push(simulate(`threshold + judge (top-1)`, t, 'ab', 1));
+  if (k > 1) outcomes.push(simulate(`threshold + judge (top-${k})`, t, 'ab', k));
+  if (bothOrders) {
+    outcomes.push(simulate(`threshold + judge (top-1), both orders`, t, 'both', 1));
+    if (k > 1) outcomes.push(simulate(`threshold + judge (top-${k}), both orders`, t, 'both', k));
+  }
 }
 
 // Apply hand labels to the hits this run produced. A label whose questions changed is an error.
@@ -225,8 +249,9 @@ const labeled: (LabeledRates & { policy: string; threshold: number })[] = outcom
 }));
 const labeledPairs = [...labels.values()].filter((l) => l !== 'unknown').length;
 
-const latencies = [...verdicts.values()].map((v) => v.latencyMs);
-const invalid = [...verdicts.values()].filter((v) => !v.valid).length;
+const allVerdicts = [...verdicts.values(), ...reversed.values()];
+const latencies = allVerdicts.map((v) => v.latencyMs);
+const invalid = allVerdicts.filter((v) => !v.valid).length;
 const rank1Correct = usedQueries.filter((q) => q.kind === 'rewrite' && q.top[0].id === q.itemId).length / usedPairs;
 
 // ---------- Report ----------
@@ -345,9 +370,37 @@ for (const r of labeled) {
 }
 lines.push('');
 
+if (bothOrders) {
+  const pairs: OrderPair[] = [];
+  for (const q of usedQueries) {
+    for (const c of q.top.filter((c) => c.similarity >= lowestJudgeThreshold)) {
+      pairs.push({ kind: q.kind, own: c.id === q.itemId, ab: verdictOf(q, c.id), ba: reversedOf(q, c.id) });
+    }
+  }
+  const flips = countOrderFlips(pairs);
+  lines.push('## Order symmetry', '');
+  lines.push(
+    'Every candidate the judge saw was judged twice: the new question first, as a cache would ask, and the cached ' +
+      'question first. "Same only first" means the second order said different, so requiring both orders removes ' +
+      'that acceptance.',
+    '',
+  );
+  lines.push('| Query | Candidate | Judged | Orders disagree | Same only first | Same only second |', '|---|---|---:|---:|---:|---:|');
+  for (const [key, label] of [
+    ['rewrite-own', ['rewrite', 'own original']],
+    ['rewrite-other', ['rewrite', 'other original']],
+    ['related-own', ['related', 'own original']],
+    ['related-other', ['related', 'other original']],
+  ] as const) {
+    const f = flips[key];
+    lines.push(`| ${label[0]} | ${label[1]} | ${f.judged} | ${f.flipped} | ${f.sameOnlyFirst} | ${f.sameOnlySecond} |`);
+  }
+  lines.push('');
+}
+
 lines.push('## Judge cost', '');
 lines.push(
-  `${verdicts.size} judge calls, ${invalid} invalid replies. Latency on this runner: mean ${Math.round(mean(latencies))} ms, ` +
+  `${allVerdicts.length} judge calls, ${invalid} invalid replies. Latency on this runner: mean ${Math.round(mean(latencies))} ms, ` +
     `p95 ${Math.round(percentile(latencies, 95))} ms.`,
   '',
 );

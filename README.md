@@ -82,8 +82,10 @@ npm run chart      # writes results/tradeoff.svg
 Track A (downloads the dataset at run time):
 
 ```bash
-npm run track-a    # options: --sample, --judge, --prompt, --judge-thresholds, --time-budget
+npm run track-a    # options: --sample, --judge, --prompt, --judge-thresholds, --time-budget, --orders
 ```
+
+By default the judge sees each candidate in both orders (`--orders ab,ba`): the new question first, as a cache would ask, and the cached question first. The report adds policies that need both orders to agree, and an "Order symmetry" table. `--orders ab` halves the judge calls.
 
 Cross-encoder baseline (no Ollama needed; downloads the model from the Hugging Face Hub and MQP at run time):
 
