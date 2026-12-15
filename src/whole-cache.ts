@@ -241,3 +241,38 @@ export function labeledRates(c: CacheCounts, split: LabeledOtherHits): LabeledRa
     unknownShare: others === 0 ? 0 : (split.rewriteUnknown + split.relatedUnknown) / others,
   };
 }
+
+/** One candidate judged in both orders: the query first (ab) and the cached question first (ba). */
+export interface OrderPair {
+  kind: QueryKind;
+  /** The candidate is the query's own original. */
+  own: boolean;
+  ab: boolean;
+  ba: boolean;
+}
+
+export interface OrderFlips {
+  judged: number;
+  /** Candidates where the two orders disagree. */
+  flipped: number;
+  /** Disagreements where the query-first order said "same": requiring both orders removes that acceptance. */
+  sameOnlyFirst: number;
+  /** Disagreements where only the cached-question-first order said "same". */
+  sameOnlySecond: number;
+}
+
+/** Counts order disagreements per query kind and per candidate type (own original or another one). */
+export function countOrderFlips(pairs: OrderPair[]): Record<`${QueryKind}-${'own' | 'other'}`, OrderFlips> {
+  const empty = (): OrderFlips => ({ judged: 0, flipped: 0, sameOnlyFirst: 0, sameOnlySecond: 0 });
+  const out = { 'rewrite-own': empty(), 'rewrite-other': empty(), 'related-own': empty(), 'related-other': empty() };
+  for (const p of pairs) {
+    const bucket = out[`${p.kind}-${p.own ? 'own' : 'other'}`];
+    bucket.judged++;
+    if (p.ab !== p.ba) {
+      bucket.flipped++;
+      if (p.ab) bucket.sameOnlyFirst++;
+      else bucket.sameOnlySecond++;
+    }
+  }
+  return out;
+}

@@ -5,6 +5,7 @@ import {
   type CacheQuery,
   type HitLabel,
   type ServedHit,
+  countOrderFlips,
   hitKey,
   labelOtherHits,
   labeledRates,
@@ -247,4 +248,36 @@ test('labeled rates: invariants hold for every split of random simulations', () 
       assert.ok(b.low <= b.high && b.low >= 0 && b.high <= 1);
     }
   }
+});
+
+test('countOrderFlips: counts disagreements by kind, candidate and direction', () => {
+  const pairs = [
+    { kind: 'rewrite' as const, own: true, ab: true, ba: true }, // agree
+    { kind: 'rewrite' as const, own: true, ab: true, ba: false }, // same only first
+    { kind: 'rewrite' as const, own: false, ab: false, ba: true }, // same only second
+    { kind: 'related' as const, own: true, ab: true, ba: false }, // same only first
+    { kind: 'related' as const, own: true, ab: false, ba: false }, // agree
+    { kind: 'related' as const, own: false, ab: true, ba: false }, // same only first
+  ];
+  assert.deepEqual(countOrderFlips(pairs), {
+    'rewrite-own': { judged: 2, flipped: 1, sameOnlyFirst: 1, sameOnlySecond: 0 },
+    'rewrite-other': { judged: 1, flipped: 1, sameOnlyFirst: 0, sameOnlySecond: 1 },
+    'related-own': { judged: 2, flipped: 1, sameOnlyFirst: 1, sameOnlySecond: 0 },
+    'related-other': { judged: 1, flipped: 1, sameOnlyFirst: 1, sameOnlySecond: 0 },
+  });
+});
+
+test('both orders: a candidate rejected in one order falls through to the next one', () => {
+  // A query whose top candidate passes only in the first order, and whose second passes in both.
+  const queries: CacheQuery[] = [
+    { kind: 'related', itemId: 0, top: [{ id: 5, similarity: 0.9 }, { id: 0, similarity: 0.8 }] },
+  ];
+  const ab = (_q: CacheQuery, id: number) => id === 5 || id === 0;
+  const ba = (_q: CacheQuery, id: number) => id === 0;
+  const one = simulateCache(queries, { threshold: 0.6, depth: 2, judge: ab }).counts;
+  const both = simulateCache(queries, { threshold: 0.6, depth: 2, judge: (q, id) => ab(q, id) && ba(q, id) }).counts;
+  // One order serves the other original (5); both orders reject it and fall through to the own original.
+  assert.equal(one.relatedOther, 1);
+  assert.equal(both.relatedOther, 0);
+  assert.equal(both.relatedOwn, 1);
 });
