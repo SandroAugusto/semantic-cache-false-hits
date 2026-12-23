@@ -71,12 +71,19 @@ something the data does not show.
   dropped without being counted.
 - Cache keys include everything that changes the output: model, prefix and text
   for embeddings; model, system prompt and both questions, in order, for
-  verdicts. Flag a new input (an option, a prompt template, a pair order) that
+  verdicts, plus effort and thinking for Claude judges (their key hashes the whole
+  request body). Flag a new input (an option, a prompt template, a pair order) that
   affects the output and is missing from the key: it makes a rerun read stale
   results as if they were fresh.
-- Judge latency is the model time reported by Ollama, and the warm-up call stays
-  out of it. Flag a change that measures wall-clock time including model load.
-- `temperature: 0` and the JSON schema stay on every judge call.
+- Ollama judge latency is the model time reported by Ollama, and the warm-up call
+  stays out of it. Flag a change that measures wall-clock time including model
+  load. The Claude API reports no model time: that latency is the wall clock of the
+  successful request, without retries, and the report says so.
+- The JSON schema stays on every judge call, and `temperature: 0` on every Ollama
+  call. The Claude models used here reject `temperature`.
+- A Claude reply whose stop reason is not `end_turn` is invalid, even if it parses.
+- Claude runs stop at `--max-cost`. Flag a path that calls the API without
+  counting its cost.
 
 ### Reproducibility
 

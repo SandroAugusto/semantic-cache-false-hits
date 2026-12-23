@@ -5,8 +5,10 @@
 A set of command-line experiments. They read question pairs, call a local
 [Ollama](https://ollama.com) server for embeddings and judge verdicts, and write
 reports under `results/`. There is no server, no user input from a network, no
-authentication and no personal data. Two GitHub Actions workflows run the
-experiments and commit the results to the repository.
+authentication and no personal data. GitHub Actions workflows run the
+experiments and commit the results to the repository. One of them,
+`track-a-claude.yml`, sends question pairs to the Claude API with a key kept in
+the `ANTHROPIC_API_KEY` repository secret.
 
 ## Reporting a vulnerability
 
@@ -21,7 +23,7 @@ For automated and human security review of pull requests.
 ### Threat model
 
 - **Assets:** the workflow token, which has `contents: write` and can push to
-  the repository; the integrity of the committed results; contributors'
+  the repository; the `ANTHROPIC_API_KEY` secret, which spends money; the integrity of the committed results; contributors'
   machines.
 - **Trust boundaries:**
   - pull requests from forks, and anything that decides which code the
@@ -47,7 +49,11 @@ For automated and human security review of pull requests.
 
 - Adds a `pull_request` or `pull_request_target` trigger to a workflow that has
   `contents: write`, or otherwise lets code from a fork run with that token.
-- Widens `permissions`, or adds a secret to a job.
+- Widens `permissions`, or adds a secret to a job. `ANTHROPIC_API_KEY` belongs only
+  to the judge step of `track-a-claude.yml`, in a job that installs nothing: no
+  Ollama, no `npm ci`.
+- Reads the API key from anywhere but the environment, writes it to a log, a cache or
+  a report, or sends it to a host other than `api.anthropic.com`.
 - Interpolates `${{ inputs.* }}` or any event field directly into a `run:`
   script. Inputs reach the shell through `env:` and are quoted where used.
 - Uses a workflow input to build a path without constraining it. `report_dir`

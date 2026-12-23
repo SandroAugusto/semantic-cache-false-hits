@@ -3,13 +3,29 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { modelDigest } from './ollama-models.ts';
 
+export interface TokenUsage {
+  inputTokens: number;
+  /** Includes thinking tokens. */
+  outputTokens: number;
+  thinkingTokens: number;
+}
+
+export interface Judge {
+  readonly name: string;
+  judge(a: string, b: string): Promise<Verdict>;
+}
+
 export interface Verdict {
   /** The judge's answer; false when the reply could not be parsed (conservative: no cache hit). */
   same: boolean;
-  /** Model time reported by Ollama (total_duration), in milliseconds. */
+  /** Milliseconds. Ollama: model time it reports (total_duration). Claude: wall-clock time of the request. */
   latencyMs: number;
   valid: boolean;
   raw: string;
+  /** Claude judges only. */
+  usage?: TokenUsage;
+  servedModel?: string;
+  judgedOn?: string;
 }
 
 interface JudgeOptions {
@@ -30,7 +46,7 @@ const RESPONSE_SCHEMA = {
  * Asks a small local LLM (through Ollama's /api/chat) whether two questions can share one answer.
  * Uses temperature 0 and a JSON schema for the reply. Verdicts are cached on disk.
  */
-export class OllamaJudge {
+export class OllamaJudge implements Judge {
   readonly name: string;
   private readonly options: JudgeOptions;
   private cache: Record<string, Verdict> | undefined;
