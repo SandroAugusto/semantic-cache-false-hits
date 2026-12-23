@@ -13,10 +13,12 @@ import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { OllamaEmbedder } from './embed.ts';
+import { ClaudeJudge, EFFORTS, type Effort, PRICES_READ_ON, type Thinking, costUsd, isClaudeModel } from './claude-judge.ts';
 import { type Verdict, OllamaJudge } from './judge.ts';
 import { cosineSimilarity, percentile } from './metrics.ts';
 import { MQP_URL, loadMqp, seededShuffle } from './mqp.ts';
 import { type LabelRow, labelsForRun, pairHash, parseLabelFile } from './labels.ts';
+import { runInOrder } from './pool.ts';
 import { PROMPTS } from './prompts.ts';
 import {
   type Bound,
@@ -42,15 +44,25 @@ const { values } = parseArgs({
     k: { type: 'string', default: '3' },
     thresholds: { type: 'string', default: '0.55,0.6,0.65,0.7,0.75,0.8,0.85,0.9' },
     'judge-thresholds': { type: 'string', default: '0.6,0.7' },
+    // An Ollama model, or a Claude model ("claude-...", needs ANTHROPIC_API_KEY and costs money).
     judge: { type: 'string', default: 'qwen2.5:3b' },
     prompt: { type: 'string', default: 'health' },
     // "ab": the judge sees the new question first, as a real cache would ask. "ab,ba": also with
     // the cached question first, to measure order symmetry and a policy that needs both to agree.
     orders: { type: 'string', default: 'ab,ba' },
     'max-judge-calls': { type: 'string', default: '2000' },
+    // Claude judges only. Calls already started finish, so a run can end slightly over --max-cost.
+    effort: { type: 'string', default: 'low' },
+    thinking: { type: 'string', default: 'adaptive' },
+    concurrency: { type: 'string', default: '8' },
+    'max-cost': { type: 'string', default: '5' },
     // Stop judging after this many minutes and report on the queries finished so far.
     'time-budget': { type: 'string', default: '35' },
     'embed-model': { type: 'string', default: 'nomic-embed-text' },
+    // Split a run in two: --embed-only fills the embedding cache and prints the digest of the weights;
+    // --embed-digest then reads that cache without an Ollama server.
+    'embed-only': { type: 'boolean', default: false },
+    'embed-digest': { type: 'string' },
     prefix: { type: 'string', default: 'none' },
     host: { type: 'string', default: process.env.OLLAMA_HOST ?? 'http://localhost:11434' },
     out: { type: 'string', default: 'results' },
@@ -89,6 +101,32 @@ if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(values['report-dir']!)) {
   throw new Error(`--report-dir must be a single folder name (letters, digits, ".", "_", "-"), got "${values['report-dir']}"`);
 }
 
+if (!EFFORTS.includes(values.effort as Effort)) throw new Error(`--effort must be one of ${EFFORTS.join(', ')}, got "${values.effort}"`);
+if (values.thinking !== 'adaptive' && values.thinking !== 'disabled') {
+  throw new Error(`--thinking must be "adaptive" or "disabled", got "${values.thinking}"`);
+}
+const maxCostUsd = Number(values['max-cost']);
+if (!(maxCostUsd > 0) || !Number.isFinite(maxCostUsd)) throw new Error(`--max-cost must be a positive number, got "${values['max-cost']}"`);
+// Ollama serves one request at a time here, so its latency numbers stay free of queueing.
+const concurrency = isClaudeModel(values.judge!) ? positiveInteger('concurrency', values.concurrency!) : 1;
+
+const judgeOptions = {
+  model: values.judge!,
+  promptName: values.prompt!,
+  systemPrompt: PROMPTS[values.prompt!],
+  cachePath: join(values.out!, '.judge-cache.json'),
+};
+// Built before the slow part, so a bad option or a missing key fails right away.
+const claudeJudge =
+  isClaudeModel(values.judge!) && !values['embed-only']
+    ? new ClaudeJudge({
+        ...judgeOptions,
+        effort: values.effort as Effort,
+        thinking: values.thinking as Thinking,
+        apiKey: process.env.ANTHROPIC_API_KEY ?? '',
+      })
+    : undefined;
+
 const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
 const num = (v: number) => v.toFixed(3);
 
@@ -105,10 +143,15 @@ const embedder = new OllamaEmbedder({
   prefix: values.prefix === 'none' ? '' : values.prefix!,
   host: values.host!,
   cachePath: join(values.out!, '.embeddings-cache.json'),
+  digest: values['embed-digest'],
 });
 const originals = await embedder.embed(items.map((i) => i.original));
 const positives = await embedder.embed(items.map((i) => i.positive));
 const negatives = await embedder.embed(items.map((i) => i.negative));
+if (values['embed-only']) {
+  console.log(`Embedding digest: ${embedder.digest}`);
+  process.exit(0);
+}
 
 // ---------- Part 1: pairs ----------
 const posSims = items.map((_, i) => cosineSimilarity(originals[i], positives[i]));
@@ -159,36 +202,45 @@ if (plannedCalls * (bothOrders ? 2 : 1) > Number(values['max-judge-calls'])) {
   throw new Error(`Would need ${plannedCalls * (bothOrders ? 2 : 1)} judge calls; limit is ${values['max-judge-calls']}. Lower --sample.`);
 }
 
-const judge = new OllamaJudge({
-  model: values.judge!,
-  promptName: values.prompt!,
-  systemPrompt: PROMPTS[values.prompt!],
-  host: values.host!,
-  cachePath: join(values.out!, '.judge-cache.json'),
-});
+const ollamaJudge = claudeJudge ? undefined : new OllamaJudge({ ...judgeOptions, host: values.host! });
+const judge = claudeJudge ?? ollamaJudge!;
 const verdicts = new Map<string, Verdict>();
 /** The same candidates with the cached question first; empty unless --orders is "ab,ba". */
 const reversed = new Map<string, Verdict>();
 const budgetMs = Number(values['time-budget']) * 60_000;
 const judgingStarted = Date.now();
-let done = 0;
-for (const q of queries) {
-  // Queries come in (rewrite, related) pairs; only stop between pairs so the sample stays balanced.
-  if (done % 2 === 0 && Date.now() - judgingStarted > budgetMs) {
-    console.log(`  time budget reached after ${done} queries; reporting on those.`);
-    break;
-  }
-  for (const c of q.top.filter((c) => c.similarity >= lowestJudgeThreshold)) {
-    // The new question first, the cached one second, as a real cache would ask.
-    verdicts.set(`${q.kind}:${q.itemId}:${c.id}`, await judge.judge(q.text, items[c.id].original));
-    if (bothOrders) reversed.set(`${q.kind}:${q.itemId}:${c.id}`, await judge.judge(items[c.id].original, q.text));
-  }
-  if (++done % 50 === 0) console.log(`  judged queries: ${done}/${queries.length}`);
+let stopReason = '';
+// Queries come in (rewrite, related) pairs; only stop between pairs so the sample stays balanced.
+const shouldStop = () => {
+  if (stopReason) return true;
+  if (Date.now() - judgingStarted > budgetMs) stopReason = 'time';
+  else if (claudeJudge && claudeJudge.spentUsd >= maxCostUsd) stopReason = 'cost';
+  return stopReason !== '';
+};
+let finishedPairs = 0;
+let donePairs: number;
+try {
+  donePairs = await runInOrder(queries.length / 2, concurrency, shouldStop, async (pair) => {
+    for (const q of [queries[2 * pair], queries[2 * pair + 1]]) {
+      for (const c of q.top.filter((c) => c.similarity >= lowestJudgeThreshold)) {
+        // The new question first, the cached one second, as a real cache would ask.
+        verdicts.set(`${q.kind}:${q.itemId}:${c.id}`, await judge.judge(q.text, items[c.id].original));
+        if (bothOrders) reversed.set(`${q.kind}:${q.itemId}:${c.id}`, await judge.judge(items[c.id].original, q.text));
+      }
+    }
+    if (++finishedPairs % 25 === 0) console.log(`  judged queries: ${finishedPairs * 2}/${queries.length}`);
+  });
+} finally {
+  // Paid verdicts reach the disk even when a later call fails.
+  await claudeJudge?.flush();
 }
+const done = donePairs * 2;
+if (done < queries.length) console.log(`  ${stopReason} budget reached after ${done} queries; reporting on those.`);
+if (claudeJudge) console.log(`Spent in this run: US$ ${claudeJudge.spentUsd.toFixed(4)}.`);
 // Verdicts are cached on disk, so a later run resumes where this one stopped.
 const usedQueries = queries.slice(0, done);
 const usedPairs = usedQueries.length / 2;
-if (usedPairs === 0) throw new Error('No queries were judged within the time budget.');
+if (usedPairs === 0) throw new Error('No queries were judged within the budget.');
 
 interface Outcome extends LegacyRates {
   policy: string;
@@ -264,11 +316,21 @@ lines.push(
     'so this report shows aggregates only.',
   '',
 );
-lines.push(
-  `Embeddings: ${embedder.name}. Judge: ${judge.name}. ` +
-    `Weights (Ollama digests): ${shortDigest(embedder.digest ?? '')}, ${shortDigest(judge.digest ?? '')}.`,
-  '',
-);
+if (ollamaJudge) {
+  lines.push(
+    `Embeddings: ${embedder.name}. Judge: ${judge.name}. ` +
+      `Weights (Ollama digests): ${shortDigest(embedder.digest ?? '')}, ${shortDigest(ollamaJudge.digest ?? '')}.`,
+    '',
+  );
+} else {
+  const served = [...new Set(allVerdicts.map((v) => v.servedModel))].sort().join(', ');
+  const days = allVerdicts.map((v) => v.judgedOn ?? '').sort();
+  lines.push(
+    `Embeddings: ${embedder.name}, weights (Ollama digest) ${shortDigest(embedder.digest ?? '')}. Judge: ${judge.name}, ` +
+      `served as ${served}, judged ${[...new Set([days[0], days.at(-1)])].join(' to ')}. A hosted model has no weights digest.`,
+    '',
+  );
+}
 
 lines.push('## Part 1: pairs', '');
 lines.push(`- Mean similarity, original vs. rewrite: **${num(mean(posSims))}**`);
@@ -400,19 +462,35 @@ if (bothOrders) {
 
 lines.push('## Judge cost', '');
 lines.push(
-  `${allVerdicts.length} judge calls, ${invalid} invalid replies. Latency on this runner: mean ${Math.round(mean(latencies))} ms, ` +
-    `p95 ${Math.round(percentile(latencies, 95))} ms.`,
+  `${allVerdicts.length} judge calls, ${invalid} invalid replies. ` +
+    `${claudeJudge ? `Latency, wall clock with the network included, up to ${concurrency} calls at a time` : 'Latency on this runner'}: ` +
+    `mean ${Math.round(mean(latencies))} ms, p95 ${Math.round(percentile(latencies, 95))} ms.`,
   '',
 );
+if (claudeJudge) {
+  const usages = allVerdicts.map((v) => v.usage!);
+  const meanCost = mean(usages.map((u) => costUsd(values.judge!, u)));
+  lines.push(
+    `Tokens per call: mean ${Math.round(mean(usages.map((u) => u.inputTokens)))} in, ` +
+      `${Math.round(mean(usages.map((u) => u.outputTokens)))} out, of which ${Math.round(mean(usages.map((u) => u.thinkingTokens)))} thinking. ` +
+      `Cost: US$ ${(meanCost * 1000).toFixed(3)} per 1,000 calls, US$ ${(meanCost * usages.length).toFixed(3)} for all of them, ` +
+      `at list prices read on ${PRICES_READ_ON}.`,
+    '',
+  );
+}
 
 lines.push('## Caveats', '');
 lines.push('- The related questions were written on purpose to share keywords with the original: they are realistic in wording, not in frequency.');
 lines.push('- Rewrites may change details the doctor judged irrelevant (for example, an age). A strict judge can call those "different", which lowers savings but not safety.');
 lines.push('- Hits on a different original count as wrong in the main tables, although MQP does not label them; the hand-labeled ranges are in "With hand labels".');
 lines.push('- The judge compares two questions, never the stored answer: it measures shared intent, not whether a concrete answer applies.');
+if (claudeJudge) {
+  lines.push('- The dataset has been public since 2020, so a hosted model may have seen it in training. A good score here needs confirmation on unpublished questions.');
+  lines.push('- These models take no temperature setting, so a rerun without the verdict cache can change some verdicts.');
+}
 lines.push(`- ${usedPairs} sampled queries per kind: at ${pct(1 / usedPairs)} per query, small rates are noisy.`);
 if (usedPairs < sampleSize) {
-  lines.push(`- The time budget stopped judging after ${usedPairs} of the ${sampleSize} planned pairs; rerunning the workflow resumes from the cached verdicts.`);
+  lines.push(`- The ${stopReason} budget stopped judging after ${usedPairs} of the ${sampleSize} planned pairs; rerunning the workflow resumes from the cached verdicts.`);
 }
 lines.push('');
 

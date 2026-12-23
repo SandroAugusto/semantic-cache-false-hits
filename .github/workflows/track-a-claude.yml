@@ -1,0 +1,171 @@
+name: Track A (Claude judge)
+
+# On demand only: every run spends API credits, up to max_cost.
+on:
+  workflow_dispatch:
+    inputs:
+      judge:
+        description: Claude model used as the judge
+        type: choice
+        options: [claude-haiku-5-5, claude-sonnet-5-6, claude-opus-5-6]
+        default: claude-haiku-5-5
+      effort:
+        description: How much the model reasons
+        type: choice
+        options: [low, medium, high]
+        default: low
+      thinking:
+        description: Thinking mode (disabled works on Haiku only)
+        type: choice
+        options: [adaptive, disabled]
+        default: adaptive
+      sample:
+        description: Questions of each kind (1524 is the whole dataset)
+        default: '50'
+      max_cost:
+        description: Stop after this many US dollars
+        default: '1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: track-a-claude
+  cancel-in-progress: false
+
+jobs:
+  # Runs downloaded code (the Ollama installer, the model), so it never sees the API key.
+  embed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      digest: ${{ steps.embed.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: results/.embeddings-cache.json
+          key: track-a-claude-embeddings-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: track-a-claude-embeddings-
+
+      - name: Install Ollama
+        run: curl -fsSL https://ollama.com/install.sh | sh
+
+      - name: Start Ollama and pull the embedding model
+        run: |
+          ollama serve > /tmp/ollama.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://localhost:11434/api/version && break; sleep 1; done
+          ollama pull nomic-embed-text
+
+      - name: Embed
+        id: embed
+        run: |
+          node src/cache-sim.ts --embed-only | tee /tmp/embed.log
+          digest="$(sed -n 's/^Embedding digest: //p' /tmp/embed.log)"
+          [[ "$digest" =~ ^[A-Za-z0-9:]+$ ]] || { echo "::error::no embedding digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/save@v4
+        with:
+          path: results/.embeddings-cache.json
+          key: track-a-claude-embeddings-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # Holds the API key, so it installs nothing: only this repository's code runs, on plain Node.
+  judge:
+    needs: embed
+    runs-on: ubuntu-latest
+    timeout-minutes: 58
+    outputs:
+      report_dir: ${{ steps.inputs.outputs.report_dir }}
+    env:
+      JUDGE: ${{ inputs.judge }}
+      EFFORT: ${{ inputs.effort }}
+      THINKING: ${{ inputs.thinking }}
+      SAMPLE: ${{ inputs.sample }}
+      MAX_COST: ${{ inputs.max_cost }}
+      DIGEST: ${{ needs.embed.outputs.digest }}
+    steps:
+      - name: Validate inputs
+        id: inputs
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$SAMPLE" =~ ^[1-9][0-9]*$ ]] || fail "sample must be a positive integer"
+          [[ "$MAX_COST" =~ ^[0-9]+(\.[0-9]+)?$ ]] || fail "max_cost must be a number"
+          mode="$EFFORT"
+          if [[ "$THINKING" == "disabled" ]]; then mode="$EFFORT-no-thinking"; fi
+          report_dir="mqp-$JUDGE-$mode-n$SAMPLE"
+          [[ "$report_dir" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "invalid report folder"
+          echo "report_dir=$report_dir" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: results/.embeddings-cache.json
+          key: track-a-claude-embeddings-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: track-a-claude-embeddings-${{ github.run_id }}-
+          fail-on-cache-miss: true
+
+      # Verdicts already paid for carry over between runs.
+      - uses: actions/cache/restore@v4
+        with:
+          path: results/.judge-cache.json
+          key: track-a-claude-verdicts-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: track-a-claude-verdicts-
+
+      - name: Judge
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPORT_DIR: ${{ steps.inputs.outputs.report_dir }}
+        run: |
+          node src/cache-sim.ts --judge "$JUDGE" --effort "$EFFORT" --thinking "$THINKING" \
+            --sample "$SAMPLE" --k 1 --orders ab --max-judge-calls 4000 --max-cost "$MAX_COST" \
+            --time-budget 45 --embed-digest "$DIGEST" --report-dir "$REPORT_DIR"
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: results/.judge-cache.json
+          key: track-a-claude-verdicts-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: track-a-claude-results
+          path: results/${{ steps.inputs.outputs.report_dir }}/
+          retention-days: 7
+
+  commit:
+    name: Commit results
+    needs: judge
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      REPORT_DIR: ${{ needs.judge.outputs.report_dir }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: track-a-claude-results
+          path: results/${{ needs.judge.outputs.report_dir }}
+
+      - name: Commit results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "results/$REPORT_DIR/"
+          git diff --cached --quiet && exit 0
+          git commit -m "Update Track A results ($REPORT_DIR) [skip ci]"
+          git pull --rebase --autostash
+          git push
