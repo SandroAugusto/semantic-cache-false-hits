@@ -75,6 +75,8 @@ export interface ClaudeJudgeOptions {
   thinking: Thinking;
   apiKey: string;
   cachePath: string;
+  /** No new request starts once the calls made by this process have cost this much. */
+  maxCostUsd?: number;
   /** Replaced in tests. */
   fetch?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
@@ -116,6 +118,8 @@ export class ClaudeJudge implements Judge {
     const key = createHash('sha256').update(`${API_VERSION}\u0000${JSON.stringify(body)}`).digest('hex');
     if (cache[key]) return cache[key];
 
+    // Checked per request, after the cache: a cached verdict is free and never blocked.
+    if (this.options.maxCostUsd !== undefined && this.spentUsd >= this.options.maxCostUsd) throw new CostLimitReached();
     const { reply, latencyMs } = await this.request(body);
     const usage: TokenUsage = {
       inputTokens: reply.usage?.input_tokens ?? 0,
@@ -219,6 +223,9 @@ export class ClaudeJudge implements Judge {
     })());
   }
 }
+
+/** Thrown instead of starting a request once `maxCostUsd` is spent. */
+export class CostLimitReached extends Error {}
 
 class FatalApiError extends Error {}
 

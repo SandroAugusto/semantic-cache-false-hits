@@ -3,7 +3,7 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ClaudeJudge, type ClaudeJudgeOptions, costUsd, parseReply } from '../src/claude-judge.ts';
+import { ClaudeJudge, type ClaudeJudgeOptions, CostLimitReached, costUsd, parseReply } from '../src/claude-judge.ts';
 import { runInOrder } from '../src/pool.ts';
 
 const reply = (text: string, stop_reason = 'end_turn') => ({
@@ -167,4 +167,28 @@ test('runInOrder starts nothing after a failure and throws it once running work 
   );
   assert.deepEqual(started, [0, 1]);
   assert.equal(settled, true);
+});
+
+test('no request starts once the cost limit is spent, but cached verdicts are still served', async () => {
+  // Each Haiku reply costs US$ 0.0002. The limit is checked before a request: 0 and 0.0002 are
+  // under 0.0003, so two requests start; the third finds 0.0004 spent and does not.
+  const { judge, requests } = await setup([ok], { maxCostUsd: 0.0003 });
+  await judge.judge('a', 'b');
+  await judge.judge('b', 'a');
+  await assert.rejects(judge.judge('c', 'd'), CostLimitReached);
+  assert.equal(requests.length, 2);
+  assert.ok(Math.abs(judge.spentUsd - 0.0004) < 1e-12);
+  assert.equal((await judge.judge('a', 'b')).same, true);
+  assert.equal(requests.length, 2);
+});
+
+test('runInOrder counts only the unbroken run of finished work', async () => {
+  // Index 2 gives up, so 0 and 1 count; 3 finished too, but past the gap.
+  const ran: number[] = [];
+  const count = await runInOrder(4, 1, () => false, async (i) => {
+    ran.push(i);
+    return i !== 2;
+  });
+  assert.deepEqual(ran, [0, 1, 2, 3]);
+  assert.equal(count, 2);
 });

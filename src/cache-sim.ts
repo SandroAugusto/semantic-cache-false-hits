@@ -13,7 +13,7 @@ import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { OllamaEmbedder } from './embed.ts';
-import { ClaudeJudge, EFFORTS, type Effort, PRICES_READ_ON, type Thinking, costUsd, isClaudeModel } from './claude-judge.ts';
+import { ClaudeJudge, CostLimitReached, EFFORTS, type Effort, PRICES_READ_ON, type Thinking, costUsd, isClaudeModel } from './claude-judge.ts';
 import { type Verdict, OllamaJudge } from './judge.ts';
 import { cosineSimilarity, percentile } from './metrics.ts';
 import { MQP_URL, loadMqp, seededShuffle } from './mqp.ts';
@@ -51,7 +51,8 @@ const { values } = parseArgs({
     // the cached question first, to measure order symmetry and a policy that needs both to agree.
     orders: { type: 'string', default: 'ab,ba' },
     'max-judge-calls': { type: 'string', default: '2000' },
-    // Claude judges only. Calls already started finish, so a run can end slightly over --max-cost.
+    // Claude judges only. Checked before every request; calls already started finish, so a run
+    // ends over --max-cost by at most the calls in flight (--concurrency).
     effort: { type: 'string', default: 'low' },
     thinking: { type: 'string', default: 'adaptive' },
     concurrency: { type: 'string', default: '8' },
@@ -124,6 +125,7 @@ const claudeJudge =
         effort: values.effort as Effort,
         thinking: values.thinking as Thinking,
         apiKey: process.env.ANTHROPIC_API_KEY ?? '',
+        maxCostUsd,
       })
     : undefined;
 
@@ -210,7 +212,8 @@ const reversed = new Map<string, Verdict>();
 const budgetMs = Number(values['time-budget']) * 60_000;
 const judgingStarted = Date.now();
 let stopReason = '';
-// Queries come in (rewrite, related) pairs; only stop between pairs so the sample stays balanced.
+// Queries come in (rewrite, related) pairs. The time budget stops between pairs; the cost limit can
+// also stop inside one, and that pair is then left out, so the sample stays balanced.
 const shouldStop = () => {
   if (stopReason) return true;
   if (Date.now() - judgingStarted > budgetMs) stopReason = 'time';
@@ -221,12 +224,19 @@ let finishedPairs = 0;
 let donePairs: number;
 try {
   donePairs = await runInOrder(queries.length / 2, concurrency, shouldStop, async (pair) => {
-    for (const q of [queries[2 * pair], queries[2 * pair + 1]]) {
-      for (const c of q.top.filter((c) => c.similarity >= lowestJudgeThreshold)) {
-        // The new question first, the cached one second, as a real cache would ask.
-        verdicts.set(`${q.kind}:${q.itemId}:${c.id}`, await judge.judge(q.text, items[c.id].original));
-        if (bothOrders) reversed.set(`${q.kind}:${q.itemId}:${c.id}`, await judge.judge(items[c.id].original, q.text));
+    try {
+      for (const q of [queries[2 * pair], queries[2 * pair + 1]]) {
+        for (const c of q.top.filter((c) => c.similarity >= lowestJudgeThreshold)) {
+          // The new question first, the cached one second, as a real cache would ask.
+          verdicts.set(`${q.kind}:${q.itemId}:${c.id}`, await judge.judge(q.text, items[c.id].original));
+          if (bothOrders) reversed.set(`${q.kind}:${q.itemId}:${c.id}`, await judge.judge(items[c.id].original, q.text));
+        }
       }
+    } catch (error) {
+      if (!(error instanceof CostLimitReached)) throw error;
+      // The pair is left unfinished and out of the report; its paid verdicts stay in the cache.
+      stopReason ||= 'cost';
+      return false;
     }
     if (++finishedPairs % 25 === 0) console.log(`  judged queries: ${finishedPairs * 2}/${queries.length}`);
   });
