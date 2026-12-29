@@ -17,6 +17,8 @@ interface OllamaOptions {
   cachePath: string;
   /** Texts per request. One request with ~1,500 inputs makes some Ollama builds reset the connection. */
   batchSize?: number;
+  /** Known digest of the weights: with every text in the cache, no Ollama server is needed. */
+  digest?: string;
 }
 
 const DEFAULT_BATCH_SIZE = 100;
@@ -34,6 +36,7 @@ export class OllamaEmbedder implements Embedder {
 
   constructor(options: OllamaOptions) {
     this.options = options;
+    this.digest = options.digest;
     this.name = `${options.model} | prefix: ${options.prefix ? JSON.stringify(options.prefix) : 'none'}`;
   }
 

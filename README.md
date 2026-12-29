@@ -87,6 +87,23 @@ npm run track-a    # options: --sample, --judge, --prompt, --judge-thresholds, -
 
 By default the judge sees each candidate in both orders (`--orders ab,ba`): the new question first, as a cache would ask, and the cached question first. The report adds policies that need both orders to agree, and an "Order symmetry" table. `--orders ab` halves the judge calls.
 
+With a Claude model as the judge (paid API; Ollama still computes the embeddings):
+
+```bash
+export ANTHROPIC_API_KEY=...
+npm run track-a -- --judge claude-haiku-5-5 --sample 1524 --k 1 --orders ab --max-judge-calls 4000 --time-budget 45 --report-dir mqp-claude-haiku-5-5
+```
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--judge` | `qwen2.5:3b` | `claude-haiku-5-5`, `claude-sonnet-5-6` or `claude-opus-5-6` go to the Claude API |
+| `--effort` | `low` | How much the model reasons: `low`, `medium` or `high` |
+| `--thinking` | `adaptive` | `disabled` only works on Haiku 5.5; the other two always think when they need to |
+| `--max-cost` | `5` | Stops after this many US dollars and reports on the pairs judged so far |
+| `--concurrency` | `8` | Parallel API calls |
+
+The report adds tokens and cost per call. These models take no `temperature`, so unlike the local judges their verdicts are not pinned.
+
 Cross-encoder baseline (no Ollama needed; downloads the model from the Hugging Face Hub and MQP at run time):
 
 ```bash
@@ -110,7 +127,7 @@ npm run labels -- --annotation results/.annotation/mqp-unlabeled-hits.csv
 
 This copies the filled labels into `data/mqp-labels.csv`, which keeps only the ids, the label and a short hash of the two questions, so no dataset text is committed. The next Track A run applies them and adds a "With hand labels" table, where every rate that depends on hits still unlabeled is a range. If the dataset changes under the ids, the hash stops matching and the run fails instead of applying a label to a different pair.
 
-Three GitHub Actions workflows run everything and commit the results: `run-experiment.yml` (Experiments 1 and 2, when `data/pairs.jsonl` changes), `track-a.yml` (Track A, on demand) and `rerank.yml` (the cross-encoder baseline, on demand).
+Four GitHub Actions workflows run everything and commit the results: `run-experiment.yml` (Experiments 1 and 2, when `data/pairs.jsonl` changes), `track-a.yml` (Track A, on demand), `track-a-claude.yml` (Track A with a Claude judge, on demand, needs the `ANTHROPIC_API_KEY` secret) and `rerank.yml` (the cross-encoder baseline, on demand).
 
 ```bash
 npm test           # metric tests
